@@ -1,7 +1,7 @@
 // Package harness implements the agent's core loop as a state machine:
 // stream a completion, recover from max-output-tokens / prompt-too-long,
-// surface text/thinking/tool events, execute tool calls through a streaming
-// executor (FIFO + exclusive scheduling), gate the Stop transition with hooks
+// surface text/thinking/tool events, execute complete tool calls through an
+// ordered executor, gate the Stop transition with hooks
 // and a token budget, and repeat. It is exposed as a range-over-func iterator
 // of Events and threads context cancellation throughout.
 package harness
@@ -57,6 +57,7 @@ const (
 	ContinueReactiveCompactRetry    ContinueReason = "reactive_compact_retry"
 	ContinueMaxOutputTokensEscalate ContinueReason = "max_output_tokens_escalate"
 	ContinueMaxOutputTokensRecovery ContinueReason = "max_output_tokens_recovery"
+	ContinueMalformedToolRecovery   ContinueReason = "malformed_tool_recovery"
 	ContinueStopHookBlocking        ContinueReason = "stop_hook_blocking"
 	ContinueTokenBudget             ContinueReason = "token_budget_continuation"
 	ContinueTaskNotification        ContinueReason = "task_notification"

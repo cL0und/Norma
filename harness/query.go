@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"iter"
 	"strconv"
@@ -260,6 +261,7 @@ type loop struct {
 	// recovery / continuation state
 	maxOutputTokensOverride      int
 	maxOutputTokensRecoveryCount int
+	malformedToolRecoveryCount   int
 	hasAttemptedReactiveCompact  bool
 	stopHookActive               bool
 	budget                       budgetTracker
@@ -272,6 +274,7 @@ const (
 	budgetDiminishingThreshold   = 500
 	escalatedMaxTokens           = 64000
 	maxOutputTokensRecoveryLimit = 3
+	malformedToolRecoveryLimit   = 3
 	// maxLoopIterations is a defensive backstop; turnCount counts only tool-turns,
 	// so this only guards against a pathological recovery/continuation loop.
 	maxLoopIterations = 10000
@@ -461,12 +464,10 @@ func (l *loop) run() {
 			return
 		}
 		l.hasAttemptedReactiveCompact = false
-		l.messages = append(l.messages, asst)
 		turnUsage := usageDelta(usageBefore, l.usage)
 		// The size the model just reported for its input, preferred by the
 		// compactor over local estimation on the next turn's gate check.
 		l.lastInputTokens = turnUsage.InputTokens + turnUsage.OutputTokens
-		l.record(asst, turnUsage)
 		// surface cumulative usage after each model turn so hosts can show live token
 		// counts during a run (not just at the terminal event).
 		if u := l.usage; u != (llm.Usage{}) {
@@ -474,19 +475,35 @@ func (l *loop) run() {
 				return
 			}
 		}
-		toolUses := asst.ToolUses()
 
-		// max_tokens truncation with no tool calls → escalate / resume-recovery.
-		// These continuations are retries of the same turn (they do not advance
-		// turnCount).
-		if stopReason == "max_tokens" && len(toolUses) == 0 {
+		// An incomplete model turn is diagnostic evidence, not conversation state.
+		// streamAndExecute has surfaced its text/thinking/tool bytes to the host for
+		// audit, but it deliberately did not run any tools. Do not append or record
+		// the assistant message: the retry must start from the exact clean context
+		// that preceded the truncated/malformed response.
+		if stopReason == "max_tokens" {
 			if l.handleMaxOutputTokens() {
 				continue
 			}
-			// recovery exhausted: surface the truncated turn as completion.
-		} else {
-			l.maxOutputTokensOverride = 0
+			l.finish(ReasonModelError, fmt.Errorf("model repeatedly hit the output token limit before completing its response"), "")
+			return
 		}
+		if stopReason == "malformed_tool_call" {
+			if l.handleMalformedToolCall() {
+				continue
+			}
+			l.finish(ReasonModelError, fmt.Errorf("model repeatedly returned incomplete or malformed tool arguments"), "")
+			return
+		}
+
+		// Complete response: commit it to the model-visible history, then consume
+		// the tools that streamAndExecute ran after completeness was established.
+		l.maxOutputTokensOverride = 0
+		l.maxOutputTokensRecoveryCount = 0
+		l.malformedToolRecoveryCount = 0
+		l.messages = append(l.messages, asst)
+		l.record(asst, turnUsage)
+		toolUses := asst.ToolUses()
 
 		if len(toolUses) == 0 {
 			// During the wrap-up phase, a natural stop ends the run with the ORIGINAL
@@ -655,8 +672,10 @@ func filterToolSchemas(schemas []llm.ToolSchema, disabled []string) []llm.ToolSc
 	return out
 }
 
-// handleMaxOutputTokens implements the escalate→recover(3×) flow. Returns true
-// if it injected a recovery and the loop should continue.
+// handleMaxOutputTokens implements the escalate→clean-retry(3×) flow. The
+// truncated assistant turn was intentionally not added to l.messages, so the
+// retry starts from the last complete conversation state rather than asking the
+// model to continue text it can no longer see.
 func (l *loop) handleMaxOutputTokens() bool {
 	if l.in.EscalateMaxTokens && l.maxOutputTokensOverride == 0 {
 		l.maxOutputTokensOverride = escalatedMaxTokens
@@ -665,7 +684,7 @@ func (l *loop) handleMaxOutputTokens() bool {
 	}
 	if l.maxOutputTokensRecoveryCount < maxOutputTokensRecoveryLimit {
 		nudge := llm.UserText(
-			"Output token limit hit. Resume directly — no apology, no recap of what you already wrote. Continue exactly where you left off.")
+			"Your previous response was incomplete because it hit the output token limit. Regenerate the complete answer or tool call from scratch. Do not refer to, recap, or continue the discarded partial response.")
 		l.messages = append(l.messages, nudge)
 		l.record(nudge, llm.Usage{})
 		l.maxOutputTokensRecoveryCount++
@@ -674,6 +693,22 @@ func (l *loop) handleMaxOutputTokens() bool {
 		return true
 	}
 	return false
+}
+
+// handleMalformedToolCall retries from the last complete conversation state.
+// The malformed arguments are surfaced to the host for audit but never enter
+// l.messages, and the nudge deliberately contains no copy of them.
+func (l *loop) handleMalformedToolCall() bool {
+	if l.malformedToolRecoveryCount >= malformedToolRecoveryLimit {
+		return false
+	}
+	nudge := llm.UserText(
+		"Your previous response contained incomplete or malformed tool arguments. Regenerate the complete tool call from scratch as valid JSON matching the tool schema. Do not refer to or continue the discarded partial response.")
+	l.messages = append(l.messages, nudge)
+	l.record(nudge, llm.Usage{})
+	l.malformedToolRecoveryCount++
+	l.lastContinue = ContinueMalformedToolRecovery
+	return true
 }
 
 // checkBudgetContinue continues with a nudge while under 90% of budget and not
@@ -789,10 +824,11 @@ func messageHasToolUse(m llm.Message, name string) bool {
 	return false
 }
 
-// streamAndExecute runs one model completion, surfacing text/thinking, and feeds
-// tool_use blocks to the streaming executor as they finish — so tools begin
-// running while the rest of the message is still arriving. It returns the
-// assembled assistant message, the executor, the stop reason, and flags.
+// streamAndExecute runs one model completion, surfacing text/thinking as it
+// arrives but staging every tool call until the response is known to be
+// complete. A max_tokens or malformed-tool response is audit-only: no tool is
+// run and the caller will not add the assistant message to model-visible
+// history. Complete responses execute their staged tools normally.
 // requestMessages builds the message array for one model request. A Compactor
 // that implements ContextView takes over the projection entirely; otherwise the
 // default working set (post-boundary, unpaired tool blocks dropped) is used.
@@ -827,22 +863,20 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 	var building bool
 	var curID, curName string
 	var curInput strings.Builder
-	finalizeTool := func() bool { // false = consumer stopped
+	var staged []llm.ContentBlock
+	malformed := false
+	finalizeTool := func() {
 		if !building {
-			return true
+			return
 		}
 		building = false
 		raw := strings.TrimSpace(curInput.String())
 		curInput.Reset()
-		if raw == "" || !jsonValid(raw) {
-			raw = "{}"
+		if raw == "" || !json.Valid([]byte(raw)) {
+			malformed = true
 		}
 		block := llm.ContentBlock{Type: llm.BlockToolUse, ID: curID, Name: curName, Input: []byte(raw)}
-		if !l.emit(Event{Kind: KindToolUse, ToolUse: &block}) {
-			return false
-		}
-		exec.add(block)
-		return exec.drain()
+		staged = append(staged, block)
 	}
 
 	for ev, e := range l.deps.CallModel(l.ctx, req) {
@@ -850,11 +884,8 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 			err = e
 			break
 		}
-		// Events that belong INSIDE a tool_use block must not reach
-		// finalizeTool below — that dispatches the tool and clears `building`,
-		// so any argument delta still to come would be dropped on the floor
-		// (curInput.WriteString is gated on `building`) and the tool would run
-		// with raw == "{}" while acc.Message() records the real arguments.
+		// Events that belong INSIDE a tool_use block must not reach finalizeTool
+		// below; their argument/signature fragments are part of the staged call.
 		// SEToolUseSignature trails the arguments in Gemini's current framing,
 		// but a gateway is free to attach extra_content to the chunk that only
 		// declares id/name — so route it to the accumulator, not the boundary.
@@ -865,9 +896,7 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 			acc.Add(ev)
 			continue
 		}
-		if !finalizeTool() {
-			return asst, exec, "", nil, true, false
-		}
+		finalizeTool()
 		switch ev.Type {
 		case llm.SETextDelta:
 			if ev.Text != "" && !l.emit(Event{Kind: KindText, Text: ev.Text}) {
@@ -882,21 +911,24 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 		}
 		acc.Add(ev)
 	}
-	if !finalizeTool() {
-		return asst, exec, "", nil, true, false
-	}
+	finalizeTool()
 	l.usage.Add(acc.Usage)
-	asst = acc.Message()
 	stopReason = acc.StopReason
 	if err != nil {
 		return asst, exec, stopReason, err, false, false
 	}
-	// Drain tools to completion (or synthesize on abort).
-	cs, ab := exec.finish()
-	if cs {
-		return asst, exec, stopReason, nil, true, false
+	if malformed {
+		stopReason = "malformed_tool_call"
 	}
-	return asst, exec, stopReason, nil, false, ab
+	if stopReason == "max_tokens" || stopReason == "malformed_tool_call" {
+		if !l.emitIncompleteTools(staged, stopReason) {
+			return asst, exec, stopReason, nil, true, false
+		}
+		return asst, exec, stopReason, nil, false, false
+	}
+
+	asst = acc.Message()
+	return l.executeCompleteTools(asst, exec, stopReason)
 }
 
 // completeAndExecute is the non-streaming counterpart of streamAndExecute's body.
@@ -915,6 +947,8 @@ func (l *loop) completeAndExecute(req llm.CompletionRequest) (asst llm.Message, 
 	l.usage.Add(usage)
 	asst = msg
 	stopReason = sr
+	malformed := false
+	var staged []llm.ContentBlock
 	for _, b := range msg.Content {
 		switch b.Type {
 		case llm.BlockThinking:
@@ -926,52 +960,63 @@ func (l *loop) completeAndExecute(req llm.CompletionRequest) (asst llm.Message, 
 				return asst, exec, stopReason, nil, true, false
 			}
 		case llm.BlockToolUse:
-			block := b
-			if !l.emit(Event{Kind: KindToolUse, ToolUse: &block}) {
-				return asst, exec, stopReason, nil, true, false
-			}
-			exec.add(block)
-			if !exec.drain() { // surface any results ready so far (FIFO)
-				return asst, exec, stopReason, nil, true, false
+			staged = append(staged, b)
+			raw := strings.TrimSpace(string(b.Input))
+			if raw == "" || !json.Valid([]byte(raw)) {
+				malformed = true
 			}
 		}
 	}
-	// Drain tools to completion (or synthesize on abort).
+	if malformed {
+		stopReason = "malformed_tool_call"
+	}
+	if stopReason == "max_tokens" || stopReason == "malformed_tool_call" {
+		if !l.emitIncompleteTools(staged, stopReason) {
+			return asst, exec, stopReason, nil, true, false
+		}
+		return asst, exec, stopReason, nil, false, false
+	}
+	return l.executeCompleteTools(asst, exec, stopReason)
+}
+
+// emitIncompleteTools preserves the raw attempted calls in the host's activity
+// stream while making their non-execution explicit. These events are audit-only:
+// neither the assistant turn nor the synthetic result is added to l.messages.
+func (l *loop) emitIncompleteTools(blocks []llm.ContentBlock, reason string) bool {
+	for i := range blocks {
+		block := blocks[i]
+		if !l.emit(Event{Kind: KindToolUse, ToolUse: &block}) {
+			return false
+		}
+		result := llm.ToolResultText(block.ID, "Tool was not executed because the model response was incomplete ("+reason+").", true)
+		if !l.emit(Event{Kind: KindToolResult, ToolResult: &result}) {
+			return false
+		}
+	}
+	return true
+}
+
+// executeCompleteTools is the sole dispatch point for model-produced tools.
+// Callers reach it only after the complete response and every tool argument have
+// passed transport-level JSON validation; normal schema and business validation
+// still happens inside execOne.
+func (l *loop) executeCompleteTools(asst llm.Message, exec *streamExec, stopReason string) (llm.Message, *streamExec, string, error, bool, bool) {
+	for _, b := range asst.Content {
+		if b.Type != llm.BlockToolUse {
+			continue
+		}
+		block := b
+		if !l.emit(Event{Kind: KindToolUse, ToolUse: &block}) {
+			return asst, exec, stopReason, nil, true, false
+		}
+		exec.add(block)
+		if !exec.drain() {
+			return asst, exec, stopReason, nil, true, false
+		}
+	}
 	cs, ab := exec.finish()
 	if cs {
 		return asst, exec, stopReason, nil, true, false
 	}
 	return asst, exec, stopReason, nil, false, ab
-}
-
-func jsonValid(s string) bool {
-	// minimal check used only to guard tool input assembly
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return false
-	}
-	depth := 0
-	inStr := false
-	esc := false
-	for _, r := range s {
-		if inStr {
-			if esc {
-				esc = false
-			} else if r == '\\' {
-				esc = true
-			} else if r == '"' {
-				inStr = false
-			}
-			continue
-		}
-		switch r {
-		case '"':
-			inStr = true
-		case '{', '[':
-			depth++
-		case '}', ']':
-			depth--
-		}
-	}
-	return depth == 0 && !inStr
 }

@@ -42,9 +42,15 @@ func TestMaxOutputTokensRecovery(t *testing.T) {
 	if term.Reason != ReasonCompleted || term.Text != "finished" {
 		t.Fatalf("terminal=%+v", term)
 	}
-	// user, asst(partial), user(resume), asst(finished)
-	if len(term.Messages) != 4 || !strings.Contains(term.Messages[2].Text(), "Resume directly") {
+	// The discarded partial assistant turn is audit-only, not model-visible:
+	// user, user(clean-retry nudge), assistant(finished).
+	if len(term.Messages) != 3 || !strings.Contains(term.Messages[1].Text(), "Regenerate the complete") {
 		t.Fatalf("resume message not injected: %+v", term.Messages)
+	}
+	for _, msg := range term.Messages {
+		if strings.Contains(msg.Text(), "partial output") {
+			t.Fatalf("discarded partial response leaked into model history: %+v", term.Messages)
+		}
 	}
 }
 
@@ -52,12 +58,12 @@ func TestMaxOutputTokensRecoveryLimit(t *testing.T) {
 	// Always truncates → must stop after 3 recoveries (no infinite loop).
 	in := QueryInput{Messages: []llm.Message{llm.UserText("go")}, Tools: tool.NewRegistry(), PermissionMode: permission.ModeBypass, MaxTurns: 20}
 	term := drain(t, in, QueryDeps{CallModel: alwaysModel(maxTokensTurn("x"))})
-	if term.Reason != ReasonCompleted {
-		t.Fatalf("should complete after recovery limit, got %v", term.Reason)
+	if term.Reason != ReasonModelError {
+		t.Fatalf("should fail closed after recovery limit, got %v", term.Reason)
 	}
 	resumes := 0
 	for _, msg := range term.Messages {
-		if strings.Contains(msg.Text(), "Resume directly") {
+		if strings.Contains(msg.Text(), "output token limit") {
 			resumes++
 		}
 	}

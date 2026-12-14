@@ -113,8 +113,11 @@ func (a *Accumulator) flushThinking() {
 	}
 }
 
-// Message finalizes and returns the assembled assistant message. Partial tool
-// inputs are validated; malformed JSON falls back to "{}".
+// Message finalizes and returns the assembled assistant message. Tool input is
+// preserved byte-for-byte, including an empty or malformed partial input. The
+// harness decides whether the response is complete before any tool can run;
+// silently replacing malformed bytes with "{}" would turn an incomplete model
+// response into a different, apparently valid call.
 func (a *Accumulator) Message() Message {
 	a.flushText()
 	a.flushThinking()
@@ -123,9 +126,6 @@ func (a *Accumulator) Message() Message {
 	for i, b := range a.blocks {
 		if b.Type == BlockToolUse {
 			raw := strings.TrimSpace(a.toolInputs[ti].String())
-			if raw == "" || !json.Valid([]byte(raw)) {
-				raw = "{}"
-			}
 			b.Input = json.RawMessage(raw)
 			b.ThoughtSignature = a.toolSigs[ti]
 			ti++

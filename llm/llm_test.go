@@ -44,6 +44,18 @@ func TestAccumulator(t *testing.T) {
 	}
 }
 
+func TestAccumulatorPreservesMalformedToolInput(t *testing.T) {
+	acc := NewAccumulator()
+	acc.Add(StreamEvent{Type: SEToolUseStart, ToolID: "t1", ToolName: "mutate"})
+	acc.Add(StreamEvent{Type: SEToolInputJSON, Text: `{"value":`})
+	acc.Add(StreamEvent{Type: SEMessageStop})
+
+	uses := acc.Message().ToolUses()
+	if len(uses) != 1 || string(uses[0].Input) != `{"value":` {
+		t.Fatalf("malformed input was rewritten: %+v", uses)
+	}
+}
+
 func sse(lines ...string) string {
 	var b strings.Builder
 	for _, l := range lines {

@@ -6,23 +6,18 @@ import (
 	"iter"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	"github.com/Autumn-27/norma/tool"
 )
 
-// TestStreamingToolExecutionOverlapsStream proves FR-01.4: a read-only,
-// concurrency-safe tool begins executing as soon as its tool_use block finishes
-// streaming, while the rest of the assistant message is still being produced.
-//
-// The scripted model emits tool A, then tool B (whose start finalizes A and
-// dispatches it), then BLOCKS — refusing to finish the message until A has
-// actually run. If tools only ran after the stream completed, this would
-// deadlock; the test's timeout would then fire.
-func TestStreamingToolExecutionOverlapsStream(t *testing.T) {
+// TestStreamingToolExecutionWaitsForCompleteResponse proves tool calls are
+// staged until the provider has supplied the final stop reason. This prevents a
+// max_tokens or malformed response from producing irreversible side effects.
+func TestStreamingToolExecutionWaitsForCompleteResponse(t *testing.T) {
 	ran := make(chan string, 4)
+	var premature atomic.Bool
 	probe := tool.Build(tool.Spec{
 		Name: "probe",
 		Schema: map[string]any{
@@ -56,14 +51,13 @@ func TestStreamingToolExecutionOverlapsStream(t *testing.T) {
 			}
 			yield(llm.StreamEvent{Type: llm.SEToolUseStart, ToolID: "a", ToolName: "probe"}, nil)
 			yield(llm.StreamEvent{Type: llm.SEToolInputJSON, Text: `{"id":"a"}`}, nil)
-			// Starting B finalizes A, so A is dispatched and runs concurrently.
+			// Starting B finalizes A's argument bytes, but neither tool may run yet.
 			yield(llm.StreamEvent{Type: llm.SEToolUseStart, ToolID: "b", ToolName: "probe"}, nil)
 			yield(llm.StreamEvent{Type: llm.SEToolInputJSON, Text: `{"id":"b"}`}, nil)
-			// Refuse to finish the message until A has actually executed.
-			for v := range ran {
-				if v == "a" {
-					break
-				}
+			select {
+			case <-ran:
+				premature.Store(true)
+			default:
 			}
 			yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: "tool_use"}, nil)
 			yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
@@ -76,32 +70,16 @@ func TestStreamingToolExecutionOverlapsStream(t *testing.T) {
 		PermissionMode: permission.ModeBypass,
 	}
 
-	done := make(chan *Terminal, 1)
-	go func() {
-		var term *Terminal
-		for ev, err := range Query(context.Background(), in, QueryDeps{CallModel: callModel}) {
-			if err != nil {
-				t.Errorf("event err: %v", err)
-				break
-			}
-			if ev.Kind == KindResult {
-				term = ev.Terminal
-			}
-		}
-		done <- term
-	}()
-
-	select {
-	case term := <-done:
-		if term == nil || term.Reason != ReasonCompleted {
-			t.Fatalf("terminal=%+v", term)
-		}
-		// Both probes produced tool_results, paired in order.
-		results := term.Messages[2].Content
-		if len(results) != 2 || results[0].ToolUseID != "a" || results[1].ToolUseID != "b" {
-			t.Fatalf("results=%+v", results)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("deadlock: tool did not execute during streaming (FR-01.4 regression)")
+	term := drain(t, in, QueryDeps{CallModel: callModel})
+	if premature.Load() {
+		t.Fatal("tool executed before the model response was complete")
+	}
+	if term == nil || term.Reason != ReasonCompleted {
+		t.Fatalf("terminal=%+v", term)
+	}
+	// Both probes produced tool_results, paired in order after the response ended.
+	results := term.Messages[2].Content
+	if len(results) != 2 || results[0].ToolUseID != "a" || results[1].ToolUseID != "b" {
+		t.Fatalf("results=%+v", results)
 	}
 }
